@@ -26,11 +26,15 @@ public struct SessionView: Decodable, Sendable {
         public let id: String
         public let label: String?
         public let focusedBlockID: String?
+        public let zoomedBlockID: String?
+        public let tiledZoomedBlockID: String?
         public let layers: [Layer]?
         enum CodingKeys: String, CodingKey {
             case id = "window_id"
             case label
             case focusedBlockID = "focused_block_id"
+            case zoomedBlockID = "zoomed_block_id"
+            case tiledZoomedBlockID = "tiled_zoomed_block_id"
             case layers
         }
     }
