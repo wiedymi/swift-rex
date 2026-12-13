@@ -46,11 +46,16 @@ public actor RexClient {
             "type": "hello", "client": .object(identity), "api_revision": 31, "api_min_revision": 31,
         ]
         hello["reconnect_token"] = token.map(JSON.string)
-        let data = try JSONEncoder().encode(hello)
+        var data = try JSONEncoder().encode(hello)
+        if token != nil, data.count >= 512 {
+            // The token is required to resume. The display identity is optional.
+            hello["client"] = nil
+            data = try JSONEncoder().encode(hello)
+        }
         guard data.count < 512 else { throw RexError.limitExceeded }
         let socket = try await WebSocket.connect(to: endpoint, service: .control)
         do {
-            let result = try await withDeadline(.seconds(5)) {
+            let result = try await withDeadline(.seconds(5)) { [data] in
                 try await socket.send(.text(String(decoding: data, as: UTF8.self)))
                 return try await receive(socket, maximum: 65536)
             }

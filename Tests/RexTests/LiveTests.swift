@@ -160,4 +160,20 @@ extension LiveTests {
         try await client.destroy(target.sessionID)
         await client.close()
     }
+
+    @Test func reconnectWithLargeIdentity() async throws {
+        let path = try #require(ProcessInfo.processInfo.environment["SWIFT_REX_TEST_SOCKET"])
+        let field = JSON.string(String(repeating: "x", count: 185))
+        let client = try await RexClient.connect(
+            to: .unix(path: path), identity: ["kind": "app", "name": field, "version": field])
+        let session = try await client.create(shell: shell).terminal.sessionID
+        try await client.attach(session)
+        await client.suspend()
+        let replacement = try await client.reconnect()
+        #expect(replacement.welcome.resumed)
+        #expect(replacement.welcome.clientID == client.welcome.clientID)
+        #expect(try await replacement.view(session).view.sessionID == session)
+        try await replacement.destroy(session)
+        await replacement.close()
+    }
 }
