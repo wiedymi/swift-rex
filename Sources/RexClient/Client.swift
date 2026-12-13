@@ -197,6 +197,7 @@ public actor RexClient {
                     finish(id, .failure(RexError.timedOut))
                 }
                 let writer = Task {
+                    guard pending[id] != nil else { return }
                     do { try await socket.send(.text(String(decoding: data, as: UTF8.self))) } catch {
                         finish(id, .failure(error))
                     }
@@ -212,7 +213,8 @@ public actor RexClient {
         guard let entry = pending.removeValue(forKey: id) else { return }
         entry.timeout.cancel()
         // A server error is also a reply. The local send completion can arrive later.
-        if case .failure(let error) = result {
+        // During shutdown the socket rejects queued writes and owns the active frame.
+        if reader != nil, case .failure(let error) = result {
             switch error {
             case RexError.server: break
             default: entry.write.cancel()

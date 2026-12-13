@@ -16,14 +16,16 @@ public actor WebSocket {
     private let channel: any ByteChannel
     private var buffer = Data()
     private var reading = false
-    private var closed = false
+    private enum State { case open, closing, closed }
+    private var state = State.open
     private var writing = false
-    private var writers: [CheckedContinuation<Void, Never>] = []
+    private var writers: [(id: UUID, turn: CheckedContinuation<Void, Error>)] = []
+    var queuedWriteCount: Int { writers.count }
     private static let maxSize = 1 << 20
 
     private init(channel: any ByteChannel) { self.channel = channel }
     deinit {
-        if !closed {
+        if state != .closed {
             let channel = channel
             Task { await channel.close() }
         }
@@ -83,20 +85,40 @@ public actor WebSocket {
     }
 
     public func abort() async {
-        guard !closed else { return }
-        closed = true
+        guard state == .open else { return }
+        await disconnect()
+    }
+
+    private func disconnect() async {
+        guard state != .closed else { return }
+        state = .closed
+        rejectWriters()
         await channel.close()
     }
 
     public func close() async {
-        guard !closed else { return }
-        closed = true
-        if !writing {
-            try? await withDeadline(.seconds(2)) { [channel] in
-                try await channel.write(Self.frame(8, Data([3, 232])))
-            }
+        await close(payload: Data([3, 232]))
+    }
+
+    private func close(payload: Data) async {
+        guard state == .open else { return }
+        state = .closing
+        rejectWriters()
+        // Finish the active frame before sending Close. Bound both waits together.
+        try? await withDeadline(.seconds(2)) {
+            try await self.write(8, payload)
         }
-        await channel.close()
+        await disconnect()
+    }
+
+    private func rejectWriters() {
+        for writer in writers { writer.turn.resume(throwing: RexError.disconnected) }
+        writers.removeAll()
+    }
+
+    private func cancelWriter(_ id: UUID) {
+        guard let index = writers.firstIndex(where: { $0.id == id }) else { return }
+        writers.remove(at: index).turn.resume(throwing: CancellationError())
     }
 
     public func send(_ message: Message) async throws {
@@ -107,16 +129,27 @@ public actor WebSocket {
     }
 
     private func write(_ opcode: UInt8, _ bytes: Data) async throws {
-        guard bytes.count <= Self.maxSize, writers.count < 32 else { throw RexError.limitExceeded }
-        if writing { await withCheckedContinuation { writers.append($0) } }
+        try Task.checkCancellation()
+        let requiredState: State = opcode == 8 ? .closing : .open
+        guard state == requiredState else { throw RexError.disconnected }
+        guard bytes.count <= Self.maxSize, queuedWriteCount < 32 else { throw RexError.limitExceeded }
+        if writing {
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { turn in writers.append((id, turn)) }
+            } onCancel: {
+                Task { await self.cancelWriter(id) }
+            }
+        }
         writing = true
         defer {
-            if writers.isEmpty { writing = false } else { writers.removeFirst().resume() }
+            if writers.isEmpty { writing = false } else { writers.removeFirst().turn.resume() }
         }
         try Task.checkCancellation()
-        guard !closed else { throw RexError.disconnected }
+        guard state == requiredState else { throw RexError.disconnected }
         do { try await channel.write(Self.frame(opcode, bytes)) } catch {
-            await abort()
+            // A partial frame makes it unsafe to send even a queued Close.
+            await disconnect()
             throw error
         }
     }
@@ -159,7 +192,7 @@ public actor WebSocket {
     private func nextMessage(maximum: Int) async throws -> Message {
         var fragments = Data()
         var kind: UInt8?
-        while !closed {
+        while state == .open {
             try Task.checkCancellation()
             let first = try await take(2)
             let flags = first[0]
@@ -181,7 +214,7 @@ public actor WebSocket {
                         throw RexError.invalidMessage
                     }
                     let code = data.isEmpty ? 1005 : UInt16(data[0]) << 8 | UInt16(data[1])
-                    try? await write(8, data)
+                    await close(payload: data)
                     throw RexError.closed(code: code, reason: reason)
                 case 9: try await write(10, data)
                 case 10: break

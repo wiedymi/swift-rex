@@ -15,6 +15,15 @@ private actor Peer: ByteChannel {
     private let badAccept: Bool
     private let chunk: Int
     private(set) var pong: Data?
+    private(set) var closePayload: Data?
+    private var pauseNext = false
+    private var paused: CheckedContinuation<Void, Never>?
+    var isPaused: Bool { paused != nil }
+    func pauseNextWrite() { pauseNext = true }
+    func releaseWrite() {
+        paused?.resume()
+        paused = nil
+    }
     init(_ injected: Data = Data(), badAccept: Bool = false, chunk: Int = 31) {
         self.injected = injected
         self.badAccept = badAccept
@@ -22,6 +31,7 @@ private actor Peer: ByteChannel {
     }
     func close() {
         closed = true
+        releaseWrite()
         wake()
     }
     private func wake() {
@@ -35,7 +45,16 @@ private actor Peer: ByteChannel {
         input.removeFirst(result.count)
         return result
     }
-    func write(_ data: Data) throws {
+    func write(_ data: Data) async throws {
+        if pauseNext {
+            pauseNext = false
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { paused = $0 }
+            } onCancel: {
+                Task { await self.close() }
+            }
+        }
+        guard !closed else { throw RexError.disconnected }
         defer { if !input.isEmpty { wake() } }
         if data.starts(with: "GET ".utf8) {
             let request = String(decoding: data, as: UTF8.self).components(separatedBy: "\r\n")
@@ -58,7 +77,10 @@ private actor Peer: ByteChannel {
             pong = bytes
             return
         }
-        if data[0] == 136 { return }
+        if data[0] == 136 {
+            closePayload = bytes
+            return
+        }
         let object = try JSONDecoder().decode(JSON.self, from: bytes)
         if object["type"] == "hello" {
             try reply([
@@ -200,4 +222,66 @@ func malformedFrames(bytes: Data) async throws {
         }
         if n > 0 { #expect(frame[header + n - 1] ^ frame[header - 4 + (n - 1) % 4] == 0x42) }
     }
+}
+
+private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async throws {
+    try await withDeadline(.seconds(2)) {
+        while !(await condition()) {
+            try Task.checkCancellation()
+            await Task.yield()
+        }
+    }
+}
+
+@Test func cancelledWriterLeavesQueue() async throws {
+    let peer = Peer()
+    let socket = try await WebSocket.connect(to: Endpoint { peer }, service: .control)
+    await peer.pauseNextWrite()
+    let first = Task { try await socket.send(.text(#"{"type":"hello"}"#)) }
+    do {
+        try await waitUntil { await peer.isPaused }
+        let queued = Task { try await socket.send(.text("cancelled")) }
+        try await waitUntil { await socket.queuedWriteCount == 1 }
+        queued.cancel()
+        try await waitUntil { await socket.queuedWriteCount == 0 }
+        await #expect(throws: CancellationError.self) { try await queued.value }
+        #expect(await peer.isPaused)
+        await peer.releaseWrite()
+        try await first.value
+        await socket.close()
+        #expect(await peer.closePayload == Data([3, 232]))
+    } catch {
+        await socket.abort()
+        throw error
+    }
+}
+
+@Test func closeFinishesActiveFrame() async throws {
+    let peer = Peer()
+    let client = try await RexClient.connect(to: Endpoint { peer })
+    await peer.pauseNextWrite()
+    let request = Task { try await client.request("no.reply") }
+    try await waitUntil { await peer.isPaused }
+    let closing = Task { await client.close() }
+    await #expect(throws: RexError.disconnected) { try await request.value }
+    await peer.releaseWrite()
+    await closing.value
+    #expect(await peer.closePayload == Data([3, 232]))
+}
+
+@Test func closeStopsStalledWrite() async throws {
+    let peer = Peer()
+    let socket = try await WebSocket.connect(to: Endpoint { peer }, service: .control)
+    await peer.pauseNextWrite()
+    let first = Task { try await socket.send(.text("blocked")) }
+    try await waitUntil { await peer.isPaused }
+    let queued = Task { try await socket.send(.text("queued")) }
+    try await waitUntil { await socket.queuedWriteCount == 1 }
+    let closing = Task { await socket.close() }
+    await #expect(throws: RexError.disconnected) { try await queued.value }
+    #expect(await peer.isPaused)
+    await closing.value
+    await #expect(throws: RexError.disconnected) { try await first.value }
+    #expect(await peer.closePayload == nil)
+    #expect(await socket.queuedWriteCount == 0)
 }
