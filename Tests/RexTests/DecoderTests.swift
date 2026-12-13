@@ -88,3 +88,21 @@ private let snapshot = magic + record(1, Data([27, 92, 0])) + record(5) + record
     #expect(welcome.resume(at: 0x102) == Data([2]) + token + Data([2, 1, 0, 0, 0, 0, 0, 0]))
     #expect(try DataWelcome.hello(ticket: "AAECAwQFBgcICQoLDA0ODw") == Data([1]) + token)
 }
+
+@Test func interruptedControlPreservesOutputAndExit() throws {
+    let partial = "\u{1b}_rex1;0;cancelled"
+    let exit = "\u{1b}_rex1;42;{\"type\":\"child_exited\",\"exit_code\":0}\u{1b}\\"
+    for (interrupt, visible) in [
+        ("\u{18}", "VISIBLE"), ("\u{1a}", "VISIBLE"), ("", "\u{1b}[0mVISIBLE"), ("", ""),
+    ] {
+        let bytes = Data((partial + interrupt + visible + exit).utf8)
+        var parser = try TerminalDecoder(nonce: 42)
+        _ = try parser.consume(snapshot)
+        let updates = try bytes.flatMap { try parser.consume(Data([$0])) } + parser.finish()
+        let output = updates.reduce(into: Data()) { data, update in
+            if case .output(let bytes) = update { data.append(bytes) }
+        }
+        #expect(output == Data(visible.utf8))
+        #expect(updates.last == .childExited(0))
+    }
+}

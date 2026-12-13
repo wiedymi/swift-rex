@@ -113,6 +113,17 @@ public struct TerminalDecoder: Sendable {
     private mutating func parseLive(_ bytes: Data, into result: inout [TerminalUpdate]) throws {
         var output = Data()
         for byte in bytes {
+            if control.count >= Self.prefix.count {
+                // CAN and SUB cancel an APC. ESC starts a new sequence unless it ends this one.
+                if byte == 0x18 || byte == 0x1a {
+                    control.removeAll(keepingCapacity: true)
+                    continue
+                }
+                if control.last == 0x1b, byte != 0x5c {
+                    control.removeAll(keepingCapacity: true)
+                    control.append(0x1b)
+                }
+            }
             if control.count < Self.prefix.count {
                 if byte == Self.prefix[control.count] {
                     control.append(byte)

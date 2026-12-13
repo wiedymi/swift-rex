@@ -133,4 +133,31 @@ extension LiveTests {
         try await client.destroy(target.sessionID)
         await client.close()
     }
+
+    @Test func cancelledControlInProgramOutput() async throws {
+        let client = try await open()
+        var program = shell
+        program.command = ["/bin/sh", "-c", "read line; printf '\\033_rex1;0;cancelled\\030VISIBLE\\n'; exit 0"]
+        let target = try await client.create(shell: program).terminal
+        try await client.attach(target.sessionID)
+        let stream = try await client.terminal(target)
+        let output = try await withDeadline(.seconds(5)) {
+            var output = Data()
+            while let updates = try await stream.next() {
+                for update in updates {
+                    switch update {
+                    case .snapshotComplete: try await client.write("\n", to: target)
+                    case .output(let bytes): output.append(bytes)
+                    case .childExited(0): return output
+                    default: break
+                    }
+                }
+            }
+            throw RexError.disconnected
+        }
+        #expect(String(decoding: output, as: UTF8.self).contains("VISIBLE"))
+        await stream.close()
+        try await client.destroy(target.sessionID)
+        await client.close()
+    }
 }
