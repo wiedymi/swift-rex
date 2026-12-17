@@ -1,33 +1,61 @@
 # swift-rex
 
-A Swift 6 client for [Rex Server](https://www.superlogical.com/rex/docs). Supports iOS 16 and macOS 13 or later. Uses Apple frameworks only. There are no Swift package dependencies.
+A Swift client for [Rex](https://www.superlogical.com/rex/docs) on macOS and iOS. Use it to build a terminal app, reconnect to a running shell, or automate a workspace. Rex runs the programs on the server. Your app decides how to display them.
 
-## Connect
+**Swift 6 · macOS 13+ · iOS 16+ · Rex API revision 31 · No Swift package dependencies**
 
-Add this repository in Xcode with **File → Add Package Dependencies**. Select the products your target imports. Pin a tested revision.
+[Quick start](#quick-start) · [Sessions](#sessions-tabs-and-panes) · [Terminal I/O](#terminal-input-and-output) · [Links](#open-a-session-link) · [Pairing](#pair-devices) · [Files](#transfer-files) · [API reference](API.md)
 
-| Product | API |
+## Install
+
+In Xcode, choose **File → Add Package Dependencies** and enter `https://github.com/wiedymi/swift-rex.git`. Select the products you import.
+
+| Product | Use it for |
 | --- | --- |
-| RexCore | Links, QR codes, JSON, errors, events and the [method catalog](Sources/RexCore/Catalog.swift) |
-| RexTransport | Secure WebSockets, Unix sockets, paired hosts and injected byte channels |
-| RexClient | Sessions, windows, blocks, pairing, events, input, transfers and control requests |
-| RexTerminal | Ghostty snapshot framing, terminal output, metadata and stream resume |
+| `RexClient` | Connections, sessions, input, screen capture, file transfers and pairing |
+| `RexTerminal` | Live terminal output, snapshots and stream resume |
+| `RexTransport` | HTTPS, Unix sockets, custom tunnels and paired connections |
+| `RexCore` | Links, QR codes, JSON, events, errors and method names |
 
-The example executable lists sessions on a running local server. Supply the socket path reported by `rex server status --json`.
+<details>
+<summary>Swift Package Manager configuration</summary>
+
+Add this dependency to your `Package.swift`. The revision pins the library version used by these examples.
+
+```swift
+.package(
+    url: "https://github.com/wiedymi/swift-rex.git",
+    revision: "5575aa7549e6012dc95b97891ebe2e835abc088e"
+)
+```
+
+Add the products you need to your target's `dependencies` array.
+
+```swift
+.product(name: "RexClient", package: "swift-rex"),
+.product(name: "RexTransport", package: "swift-rex"),
+.product(name: "RexCore", package: "swift-rex"),
+.product(name: "RexTerminal", package: "swift-rex")
+```
+
+</details>
+
+## Quick start
+
+To try the [example program](Examples/ListSessions/ListSessions.swift) on a Mac, start Rex, clone this repository and run these commands from its root. Use the socket path reported by the first command.
 
 ```sh
+rex server status --json
 swift run rex-sessions /path/to/server.sock
 ```
 
-For a direct network connection, use a [Rex endpoint](https://www.superlogical.com/rex/docs/linux/remote-access) that authenticates the caller, such as a private Tailscale HTTPS listener. The client uses system certificate validation. The server controls access. Never expose an anonymous listener to an untrusted network.
+Here is the same read-only operation in Swift. It lists sessions and closes the connection even if the request fails.
 
 ```swift
 import RexClient
-import RexCore
 import RexTransport
 
-func listSessions(host: String) async throws -> [Session] {
-    let endpoint = try Endpoint.secure(host: host)
+func listSessions(at endpoint: Endpoint) async throws -> [Session] {
     let client = try await RexClient.connect(to: endpoint)
     do {
         let sessions = try await client.sessions()
@@ -40,83 +68,143 @@ func listSessions(host: String) async throws -> [Session] {
 }
 ```
 
-Use `Endpoint.unix(path:)` for a local socket. For SSH, supply `Endpoint(tunnel:)` with a factory that opens a fresh binary channel to the server socket for each connection. The application verifies the host key and authenticates the user. The channel must preserve byte order, support simultaneous reads and writes, and interrupt pending operations on cancellation or close. Do not allocate a PTY.
+Choose how to reach the server.
 
-## Session and pairing links
+| Connection | Endpoint |
+| --- | --- |
+| Local socket | `try Endpoint.unix(path: "/path/to/server.sock")` |
+| Private HTTPS | `try Endpoint.secure(host: "studio.example.com", port: 443)` |
+| SSH | `Endpoint(tunnel: openChannel)` with your own [SSH channel factory](API.md#connections) |
+| Already paired | `try Endpoint.paired(host.address, via: localSocket)` |
 
-Use `RexLink(text)`, `RexLink(url:)` or `RexLink(qrCode:)` for pasted text, URLs or a QR image. Parsing opens no connection.
+HTTPS uses system certificate validation. Pass a DNS name without a URL scheme. Configure [server access](https://www.superlogical.com/rex/docs/linux/remote-access) before connecting. Keep anonymous listeners off untrusted networks.
 
-- **Session or tab** — For a `.session(link)`, call `try await client.matchingSession(for: link)` on saved connections. A supplied instance ID must match, so links that include it expire on server restart. Attach to the matching session and call `view.resolve(link)` to get the target block. A missing tab or pane returns `nil`. To share a link, use `try SessionLink(sessionID: id, windowID: tabID).url`.
-- **Invite a device** — On the server socket, call `try await client.openPairing(name:)`. Show `try invitation.link.qrCode()`. Poll `pairingStatus()` once a second until the window closes. Confirm only after comparing the six digits on both devices. Use `confirmPairing(_:codeFromDevice:)`, `rejectPairing(_:)`, `closePairing()` or `removePairedDevice(_:)`. See [Rex pairing controls](https://www.superlogical.com/rex/docs/reference/api#serverpairingopen).
-- **Join on macOS** — For a `.pairing(link)`, call `try await link.pairUsingCLI(executable:name:onCode:)` with a trusted Rex executable that supports `rex pair LINK` and a running local server. Show the code to the user. Rex saves the key and host after approval. The CLI requires the one-time URL in its process arguments, visible to local process observers. Never log or store the invitation or QR image.
-- **Reconnect** — Read `try await client.pairedHosts()` on the joining server. Use `try Endpoint.paired(host.address, via: localSocket)` for control and data. This needs a local Rex server with the revision 34 dial route. The remote server can use revision 31.
+The examples below assume you have an open client. Keep it alive while you work and call `await client.close()` when you finish.
 
-The local Rex server manages the [encrypted relay connection](https://www.superlogical.com/rex/docs/security/privacy#pairing). iOS supports link parsing, QR images and server controls. It cannot run the macOS CLI or start a standalone pairing tunnel.
+## Sessions, tabs and panes
 
-## Control sessions
+A **session** is a workspace. A **window** is a tab in that workspace. A **block** can be a terminal pane or a service such as a file transfer.
 
-Use full IDs. Labels can change and can match multiple sessions. Creating a session starts its first program. Attach separately to receive events and open streams.
+To open another tab in an existing session, attach to its full ID and call `newWindow`. This example splits the new tab into two panes.
+
+```swift
+import RexClient
+
+func addTab(_ client: RexClient, to session: Session) async throws -> CreatedWindow {
+    try await client.attach(session.id)
+    let tab = try await client.newWindow(in: session.id)
+    _ = try await client.split(tab.terminal, toward: .right, ratio: 0.4)
+    return tab
+}
+```
+
+| Goal | Call |
+| --- | --- |
+| Start a separate workspace | `let first = try await client.create(label: "Build")` |
+| Attach to it | `try await client.attach(first.terminal.sessionID)` |
+| Inspect the attached layout | `try await client.view(first.terminal.sessionID).view` |
+| Leave programs running | `try await client.detach(first.terminal.sessionID)` |
+| Close one pane | `try await client.closeBlock(first.terminal)` |
+| End the entire session | `try await client.destroy(first.terminal.sessionID)` |
+
+Use IDs for selection. Labels can change or repeat. For a live session browser, [subscribe to events before attaching](API.md#events).
+
+## Terminal input and output
+
+For a one-time screen capture, call `try await client.capture(block)`. Choose `.text`, `.html` or `.vt` with the `format` argument.
+
+For an interactive terminal, open a stream with `let stream = try await client.terminal(block)` after attaching. Pass each update to your renderer in order.
 
 ```swift
 import RexTerminal
 
-func openTerminal(_ client: RexClient) async throws -> (Block, TerminalStream) {
-    let window = try await client.create(label: "example")
-    let block = window.terminal
-    try await client.attach(block.sessionID)
-    _ = try await client.claim(block, mode: .request)
-    try await client.resize(block, columns: 100, rows: 30)
-    return (block, try await client.terminal(block))
+func render(_ stream: TerminalStream, apply: @Sendable (TerminalUpdate) throws -> Void) async throws {
+    while let batch = try await stream.next() {
+        for update in batch {
+            try apply(update)
+        }
+    }
 }
 ```
 
-- Use `client.events()` before attaching. Apply the returned view, then events whose sequence exceeds the reply sequence. Refresh on a gap or a server drop notice. A slow subscriber gets an error when its buffer fills.
-- Use `newWindow`, `split`, `blocks`, `focus` and `view` to manage the layout. A block can move to another session. Resolve its current session again if it moves.
-- Await each write before sending dependent input. Use `send(.paste(text), to: block)` for paste and `write(_:to:)` for terminal text. A resize takes effect when the server grants size ownership. The resize event carries the effective dimensions.
-- Close the stream and detach to leave the program running. Call `destroy` only to end the entire session. Closing the control connection ends its subscriptions.
+Run the reader in one task and send input from another. Call `await stream.close()` when finished.
 
-The client requests API revision 31. Servers must support that revision. The catalog includes 82 control methods, 25 built-in block methods and 30 event names. Common operations have Swift helpers. Use JSON arguments for the full [control API](https://www.superlogical.com/rex/docs/reference/api), block extensions and new methods.
+The initial `.snapshot` chunks contain binary [Ghostty snapshot data](https://lib.ghostty.org/vt/guide-snapshots.html). Your renderer restores that state. After `.snapshotComplete`, feed `.output` bytes to the terminal emulator. See [all update types](API.md#terminal-streams).
+
+When a user takes control of a shared pane, claim it before resizing. The server reports the effective size in a `.resize` update.
 
 ```swift
-let status = try await client.call(.serverStatus)
-let title = try await client.call(.terminalTitle, on: block)
-let response = try await client.request("session.view", ["session_id": .string(block.sessionID)])
+import RexClient
+import RexCore
+
+func takeControl(_ client: RexClient, of block: Block) async throws {
+    let owner = try await client.claim(block, mode: .take)
+    guard let owner, owner == client.welcome.clientID else { return }
+    try await client.resize(block, columns: 100, rows: 30)
+}
 ```
 
-Inspect `rex api describe METHOD --json` for arguments and results. Treat server events, requests for client actions, clipboard data and filenames as untrusted. The library never executes a requested client action automatically. Keep tickets, reconnect tokens, command text and terminal content out of logs.
+Use `try await client.send(.paste(text), to: block)` for a paste and `try await client.write(text, to: block)` for raw text. Await each write before sending dependent input. [More input examples](API.md#input-and-screen-capture)
 
-## Stream data
+## Open a session link
 
-Use one reader per stream. Call `try await stream.next()` until it returns nil. Apply each batch in order. The first chunks contain a binary [Ghostty snapshot](https://lib.ghostty.org/vt/guide-snapshots.html). Pass those original bytes to a compatible snapshot decoder. The library checks the version, record sizes, CRC32C and checkpoint order. The renderer validates and restores the terminal state. After the snapshot, process output, resize, theme and child exit updates in order. Discard partial state after a decoding error.
+A `rex://session` link identifies a session and can select a tab or pane. Check the user's saved connections. Parsing a link never connects to a new host.
 
-The default snapshot limit is 256 MiB. Chunks arrive incrementally. The control message limit is the smaller of 1 MiB and the server limit. The client permits up to 32 outstanding requests. A text capture defaults to a 64 MiB limit.
+```swift
+import RexClient
+import RexCore
 
-For downloads, read the returned byte stream until EOF and check `waitForCompletion()`. For uploads, write the bytes and call `endInput()` before waiting for completion. File system blocks transfer tar data. The application selects paths, checks archive entries and handles local storage. See the [round trip test](Tests/RexTests/ByteTests.swift).
-
-## Recover a connection
-
-1. Stop the old reader. Use `suspend()` for planned interruptions.
-2. Use `client.reconnect()` to obtain a replacement client. Subscribe again and refresh views. If `welcome.resumed` is false, attach again.
-3. Resume a surviving terminal stream with `stream.resume()` while the server retains it. If the server rejects resume, open a fresh stream and restore its snapshot.
-4. Check the server state after a timeout. A lost reply can mean the action already ran. Reuse a creation retry key only for the same operation during the server's retry window. Never replay user input automatically.
-
-Reconnect state stays in memory. The application owns retry timing, credentials, rendering and UI. The application supplies SSH transport when needed.
-
-## Tests
-
-```sh
-swift test
-scripts/test-live.sh
-scripts/test-live.sh swift test -c release
+func findPane(_ link: SessionLink, on client: RexClient) async throws -> Block? {
+    guard let session = try await client.matchingSession(for: link) else { return nil }
+    let snapshot = try await client.attach(session.id)
+    return snapshot.view.resolve(link)
+}
 ```
 
-The first command runs offline tests. Live tests require a compatible Rex executable on PATH or in `REX_BIN`. The script creates a private server, empty configuration and temporary state. It stops the server and removes the temporary directory on exit. It accepts a custom test command for a simulator.
+Parse pasted text with `try RexLink(text)` and pass the value from `.session(let link)` to `findPane`. Once a session matches, this example leaves it attached even if the requested pane has closed. [Create and resolve links](API.md#links)
 
-```sh
-scripts/test-live.sh xcodebuild -scheme swift-rex-Package \
-    -destination 'platform=iOS Simulator,id=SIMULATOR_ID' -parallel-testing-enabled NO test
+## Pair devices
+
+A `rex://pair` invitation contains a one-time secret. Keep the URL and QR image out of logs and saved settings.
+
+1. **On the server**, call `let invite = try await client.openPairing(name: "Studio")`. Display `try invite.link.qrCode()`.
+2. **On the joining Mac**, use `try RexLink(qrCode: image)` or `try RexLink(text)`. Start the pairing request and show the six-digit code.
+3. **On the server**, poll `pairingStatus()` once per second while the invitation is open. Compare the code with the joining device before approving it.
+4. **After approval**, call `pairedHosts()` on the joining server. Use the saved `pair://` address for future connections.
+
+**Platform support** — Both platforms can parse links, read QR images and manage invitations through an authorized socket. Joining from Swift uses the official Rex CLI on macOS. The CLI receives the secret in its process arguments, which local observers may see. iOS has no standalone pairing tunnel in this package.
+
+[Pairing examples and version requirements](API.md#device-pairing) · [How Rex relays work](https://www.superlogical.com/rex/docs/security/privacy#pairing)
+
+## Transfer files
+
+Use `download(_:from:)` to read a file in chunks without loading the entire file into memory. Supply a destination that your app has already opened for writing.
+
+```swift
+import Foundation
+import RexClient
+import RexCore
+
+func download(_ path: String, from block: Block, using client: RexClient,
+              to destination: FileHandle) async throws {
+    let (stream, _) = try await client.download(path, from: block)
+    do {
+        while let chunk = try await stream.read() {
+            try destination.write(contentsOf: chunk)
+        }
+        try await stream.waitForCompletion()
+    } catch {
+        await stream.close()
+        throw error
+    }
+}
 ```
 
-Offline tests check request routing for every catalog entry. Live tests compare method names against the server schema and exercise sessions, layouts, multi-client actions, terminal streams, input, resume and file transfers. They do not exercise every administrative operation or remote network configuration.
+The caller closes the file and handles partial downloads. For uploads and directories, see [byte streams and archives](API.md#file-transfers).
 
-On macOS, `scripts/test-pairing.sh` runs a separate network test with two temporary Rex homes. Set `REX_BIN` to a pairing-capable CLI. Optionally set `REX_OWNER_BIN` to a different inviting server. This test contacts public relays, compares codes for its own test keys, exchanges terminal data and revokes the device. The default tests keep pairing offline.
+## Where to go next
+
+- [API reference](API.md) — Swift methods, data types, defaults and limits.
+- [Reconnect after a network change](API.md#recovery) — Replace the client and resume retained streams.
+- [Call the Rex API directly](API.md#control-and-block-methods) — Inspect processes, manage hosts, send client actions and use server extensions.
+- [Run the tests](API.md#tests) — Offline tests, local server tests, iOS Simulator and optional live pairing.
