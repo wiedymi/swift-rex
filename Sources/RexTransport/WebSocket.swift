@@ -35,7 +35,7 @@ public actor WebSocket {
         try await withDeadline(.seconds(10)) {
             let socket = WebSocket(channel: try await endpoint.open())
             do {
-                try await socket.upgrade(endpoint.authority, service)
+                try await socket.upgrade(endpoint.route, service)
                 return socket
             } catch {
                 await socket.abort()
@@ -43,7 +43,21 @@ public actor WebSocket {
             }
         }
     }
-    private func upgrade(_ host: String, _ service: Service) async throws {
+
+    private func upgrade(_ route: Endpoint.Route, _ service: Service) async throws {
+        let host: String
+        switch route {
+        case .socket: host = "localhost"
+        case .secure(let authority): host = authority
+        case .paired(let id):
+            host = "localhost"
+            let request = [
+                "GET /api/pairing/dial?server=\(id) HTTP/1.1", "Host: localhost",
+                "Connection: Upgrade", "Upgrade: rex.bytes.v1", "", "",
+            ].joined(separator: "\r\n")
+            _ = try await upgradeHTTP(request, to: "rex.bytes.v1")
+        }
+
         let key = Self.random(16).base64EncodedString()
         let path = service == .control ? "/api/control" : "/api/data"
         let request = [
@@ -51,6 +65,15 @@ public actor WebSocket {
             "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: \(key)",
             "Sec-WebSocket-Protocol: \(service.rawValue)", "", "",
         ].joined(separator: "\r\n")
+        let fields = try await upgradeHTTP(request, to: "websocket")
+        // RFC 6455 specifies SHA-1 for this upgrade check. TLS authenticates the host.
+        let digest = Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))
+        guard fields["sec-websocket-accept"] == Data(digest).base64EncodedString(),
+            fields["sec-websocket-protocol"] == service.rawValue, fields["sec-websocket-extensions"] == nil
+        else { throw RexError.invalidHandshake }
+    }
+
+    private func upgradeHTTP(_ request: String, to proto: String) async throws -> [String: String] {
         try await channel.write(Data(request.utf8))
         let end = Data("\r\n\r\n".utf8)
         while buffer.range(of: end) == nil {
@@ -62,9 +85,8 @@ public actor WebSocket {
         else { throw RexError.invalidHandshake }
         buffer.removeSubrange(..<range.upperBound)
         let lines = header.components(separatedBy: "\r\n")
-        guard lines.first?.split(separator: " ").prefix(2) == ["HTTP/1.1", "101"] else {
-            throw RexError.invalidHandshake
-        }
+        guard let start = lines.first?.split(separator: " "), start.count >= 2, start[0] == "HTTP/1.1",
+            let status = Int(start[1]) else { throw RexError.invalidHandshake }
         var fields: [String: String] = [:]
         for line in lines.dropFirst() {
             let pair = line.split(separator: ":", maxSplits: 1)
@@ -73,15 +95,22 @@ public actor WebSocket {
             guard fields[name] == nil else { throw RexError.invalidHandshake }
             fields[name] = pair[1].trimmingCharacters(in: .whitespaces)
         }
-        // RFC 6455 specifies SHA-1 for this upgrade check. TLS authenticates the host.
-        let digest = Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))
-        guard fields["sec-websocket-accept"] == Data(digest).base64EncodedString(),
-            fields["upgrade"]?.lowercased() == "websocket",
+        if proto == "rex.bytes.v1", (400...599).contains(status) {
+            if let size = fields["content-length"].flatMap(Int.init), (1...16384).contains(size),
+                fields["content-type"]?.hasPrefix("application/json") == true,
+                let body = try? JSONDecoder().decode(JSON.self, from: try await take(size)),
+                let code = body["code"]?.string, let message = body["error"]?.string {
+                throw RexError.server(code: code, status: status, message: message)
+            }
+            if status == 404 {
+                throw RexError.server(code: "not_supported", status: status, message: "Update the local Rex server to use paired hosts.")
+            }
+        }
+        guard status == 101, fields["upgrade"]?.lowercased() == proto,
             fields["connection"]?.lowercased().split(separator: ",").contains(where: {
                 $0.trimmingCharacters(in: .whitespaces) == "upgrade"
-            }) == true,
-            fields["sec-websocket-protocol"] == service.rawValue, fields["sec-websocket-extensions"] == nil
-        else { throw RexError.invalidHandshake }
+            }) == true else { throw RexError.invalidHandshake }
+        return fields
     }
 
     public func abort() async {

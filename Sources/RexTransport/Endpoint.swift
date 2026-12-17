@@ -12,12 +12,13 @@ public protocol ByteChannel: Sendable {
 }
 
 public struct Endpoint: Sendable {
-    let authority: String
+    enum Route: Sendable { case socket, secure(String), paired(String) }
+    let route: Route
     let open: @Sendable () async throws -> any ByteChannel
 
     /// Supply a tunnel to the remote server's socket, without a PTY.
     public init(tunnel: @escaping @Sendable () async throws -> any ByteChannel) {
-        self.authority = "localhost"
+        self.route = .socket
         self.open = tunnel
     }
 
@@ -35,13 +36,23 @@ public struct Endpoint: Sendable {
                 (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 46
             }), port > 0, let service = NWEndpoint.Port(rawValue: port)
         else { throw RexError.invalidArgument }
-        return Self(authority: port == 443 ? host : "\(host):\(port)") {
+        return Self(route: .secure(port == 443 ? host : "\(host):\(port)")) {
             NetworkChannel(.hostPort(host: .init(host), port: service), parameters: .tls)
         }
     }
 
-    private init(authority: String, open: @escaping @Sendable () async throws -> any ByteChannel) {
-        self.authority = authority
+    /// Reach an already paired host using the local Rex server's shared tunnel (revision 34+).
+    public static func paired(_ address: String, via local: Endpoint) throws -> Self {
+        let prefix = "pair://"
+        let id = address.dropFirst(prefix.count)
+        guard case .socket = local.route, address.hasPrefix(prefix), id.utf8.count == 32,
+            id.allSatisfy({ $0.isASCII && $0.isHexDigit })
+        else { throw RexError.invalidArgument }
+        return Self(route: .paired(id.lowercased()), open: local.open)
+    }
+
+    private init(route: Route, open: @escaping @Sendable () async throws -> any ByteChannel) {
+        self.route = route
         self.open = open
     }
 }

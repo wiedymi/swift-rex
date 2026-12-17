@@ -9,6 +9,7 @@ import Testing
 /// Simulate a fragmented channel such as an SSH tunnel. Echo only the method name and arguments.
 private actor Peer: ByteChannel {
     private var input = Data()
+    private(set) var dialRequests: [String] = []
     private var waiting: CheckedContinuation<Void, Never>?
     private var closed = false
     private let injected: Data
@@ -58,12 +59,20 @@ private actor Peer: ByteChannel {
         defer { if !input.isEmpty { wake() } }
         if data.starts(with: "GET ".utf8) {
             let request = String(decoding: data, as: UTF8.self).components(separatedBy: "\r\n")
+            if let first = request.first, first.hasPrefix("GET /api/pairing/dial") {
+                dialRequests.append(first)
+                #expect(request.contains("Connection: Upgrade"))
+                #expect(request.contains("Upgrade: rex.bytes.v1"))
+                input.append(contentsOf: "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: rex.bytes.v1\r\n\r\n".utf8)
+                return
+            }
+            let service = try #require(request.first { $0.hasPrefix("Sec-WebSocket-Protocol: ") })
             let key = try #require(request.first { $0.hasPrefix("Sec-WebSocket-Key: ") }).dropFirst(19)
             let accept = Data(Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8)))
                 .base64EncodedString()
             let response = [
                 "HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade",
-                "Sec-WebSocket-Protocol: rex.control.v1", "Sec-WebSocket-Accept: " + (badAccept ? "bad" : accept),
+                service, "Sec-WebSocket-Accept: " + (badAccept ? "bad" : accept),
                 "", "",
             ]
             input.append(contentsOf: response.joined(separator: "\r\n").utf8)
@@ -284,4 +293,22 @@ private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async 
     await #expect(throws: RexError.disconnected) { try await first.value }
     #expect(await peer.closePayload == nil)
     #expect(await socket.queuedWriteCount == 0)
+}
+
+@Test func pairedTransport() async throws {
+    let id = "0123456789abcdef0123456789abcdef"
+    for service: WebSocket.Service in [.control, .terminal, .bytes] {
+        let peer = Peer(chunk: 1)
+        let endpoint = try Endpoint.paired("pair://" + id, via: Endpoint { peer })
+        let socket = try await WebSocket.connect(to: endpoint, service: service)
+        #expect(await peer.dialRequests == ["GET /api/pairing/dial?server=\(id) HTTP/1.1"])
+        await socket.close()
+    }
+    let local = try Endpoint.unix(path: "/tmp/test.sock")
+    for text in ["pair://", "pair://bad", "rex://pair?a=test", "pair://\(id)/", "pair://\(id)?q", "pair://\(id)\r\n"] {
+        #expect(throws: RexError.invalidArgument) { try Endpoint.paired(text, via: local) }
+    }
+    #expect(throws: RexError.invalidArgument) {
+        try Endpoint.paired("pair://" + id, via: .secure(host: "localhost"))
+    }
 }
